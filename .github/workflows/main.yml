@@ -1,0 +1,762 @@
+name: Build ScreenHUD APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate Android project files
+        run: |
+          mkdir -p app/src/main/java/com/example/screenhud
+          mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/xml
+
+          cat << 'EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "ScreenHud"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat << 'EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.screenhud"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.screenhud"
+                  minSdk = 31
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("androidx.activity:activity-ktx:1.9.1")
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/res/values/strings.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Screen HUD</string>
+              <string name="accessibility_desc">알림창에서 질문하면 현재 화면을 캡처해 반투명 글씨로 분석해 드립니다.</string>
+          </resources>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/xml/accessibility_service_config.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canTakeScreenshot="true"
+              android:description="@string/accessibility_desc"
+              android:notificationTimeout="100" />
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.Material3.DayNight.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".ScreenAnalyzerService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service_config" />
+                  </service>
+
+                  <receiver
+                      android:name=".NotificationActionReceiver"
+                      android:exported="false" />
+
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/screenhud/GeminiClient.kt
+          package com.example.screenhud
+
+          import android.util.Base64
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.util.concurrent.TimeUnit
+
+          object GeminiClient {
+
+              private val client = OkHttpClient.Builder()
+                  .connectTimeout(20, TimeUnit.SECONDS)
+                  .readTimeout(30, TimeUnit.SECONDS)
+                  .build()
+
+              fun analyzeScreen(
+                  apiKey: String,
+                  modelName: String,
+                  jpegBytes: ByteArray,
+                  question: String
+              ): String {
+                  if (apiKey.isBlank()) {
+                      return "API 키가 비어 있어요. 앱을 열어 Gemini API 키를 먼저 저장해 주세요."
+                  }
+
+                  val base64Image = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+                  val systemPrompt = """
+                      너는 스마트폰 화면 위에 반투명 글씨로 답변을 띄워주는 도우미야.
+                      화면 전체를 장황하게 설명하지 말고, 사용자가 질문한 부분만 핵심을 짚어 한국어 2~4줄 이내로 아주 간결하게 답해줘.
+                      마크다운 기호(**, #, - 등)는 쓰지 말고 일반 텍스트로만 작성해.
+                  """.trimIndent()
+
+                  val payload = JSONObject().apply {
+                      put(
+                          "system_instruction",
+                          JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
+                      )
+                      put(
+                          "contents",
+                          JSONArray().put(
+                              JSONObject().put(
+                                  "parts",
+                                  JSONArray()
+                                      .put(
+                                          JSONObject().put(
+                                              "inline_data",
+                                              JSONObject()
+                                                  .put("mime_type", "image/jpeg")
+                                                  .put("data", base64Image)
+                                          )
+                                      )
+                                      .put(JSONObject().put("text", "질문: $question"))
+                              )
+                          )
+                      )
+                  }
+
+                  val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent?key=$apiKey"
+                  val request = Request.Builder()
+                      .url(url)
+                      .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                      .build()
+
+                  return try {
+                      client.newCall(request).execute().use { response ->
+                          val bodyStr = response.body?.string().orEmpty()
+                          if (!response.isSuccessful) {
+                              val errMsg = runCatching {
+                                  JSONObject(bodyStr).getJSONObject("error").optString("message")
+                              }.getOrDefault("")
+                              return "API 오류 (${response.code}): ${errMsg.ifBlank { "키나 모델명을 확인해 주세요." }}"
+                          }
+
+                          val root = JSONObject(bodyStr)
+                          val text = root
+                              .optJSONArray("candidates")
+                              ?.optJSONObject(0)
+                              ?.optJSONObject("content")
+                              ?.optJSONArray("parts")
+                              ?.optJSONObject(0)
+                              ?.optString("text")
+                              ?.trim()
+
+                          text.takeUnless { it.isNullOrBlank() } ?: "화면에서 답변을 생성하지 못했어요."
+                      }
+                  } catch (e: Exception) {
+                      "네트워크 오류: ${e.localizedMessage ?: "연결을 확인해 주세요."}"
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/screenhud/NotificationActionReceiver.kt
+          package com.example.screenhud
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import androidx.core.app.RemoteInput
+
+          class NotificationActionReceiver : BroadcastReceiver() {
+
+              override fun onReceive(context: Context, intent: Intent) {
+                  val service = ScreenAnalyzerService.instance ?: return
+
+                  when (intent.action) {
+                      ScreenAnalyzerService.ACTION_ASK_QUESTION -> {
+                          val question = RemoteInput.getResultsFromIntent(intent)
+                              ?.getCharSequence(ScreenAnalyzerService.KEY_TEXT_REPLY)
+                              ?.toString()
+                              ?.trim()
+                              .orEmpty()
+
+                          if (question.isNotEmpty()) {
+                              service.handleQuestionFromNotification(question)
+                          }
+                      }
+
+                      ScreenAnalyzerService.ACTION_HIDE_OVERLAY -> {
+                          service.hideOverlay()
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/screenhud/ScreenAnalyzerService.kt
+          package com.example.screenhud
+
+          import android.accessibilityservice.AccessibilityService
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Display
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.TextView
+          import androidx.core.app.NotificationCompat
+          import androidx.core.app.RemoteInput
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.SupervisorJob
+          import kotlinx.coroutines.cancel
+          import kotlinx.coroutines.launch
+          import java.io.ByteArrayOutputStream
+
+          class ScreenAnalyzerService : AccessibilityService() {
+
+              companion object {
+                  const val CHANNEL_ID = "screen_hud_channel"
+                  const val NOTIFICATION_ID = 1001
+                  const val ACTION_ASK_QUESTION = "com.example.screenhud.ACTION_ASK_QUESTION"
+                  const val ACTION_HIDE_OVERLAY = "com.example.screenhud.ACTION_HIDE_OVERLAY"
+                  const val KEY_TEXT_REPLY = "key_text_reply"
+
+                  const val PREFS_NAME = "screen_hud_prefs"
+                  const val KEY_API_KEY = "gemini_api_key"
+                  const val KEY_MODEL_NAME = "gemini_model_name"
+                  const val DEFAULT_MODEL = "gemini-2.5-flash"
+
+                  @Volatile
+                  var instance: ScreenAnalyzerService? = null
+                      private set
+              }
+
+              private lateinit var windowManager: WindowManager
+              private lateinit var notificationManager: NotificationManager
+              private val mainHandler = Handler(Looper.getMainLooper())
+              private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+              private var overlayView: TextView? = null
+              private val hideRunnable = Runnable { hideOverlay() }
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+                  windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+                  notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+
+                  createNotificationChannel()
+                  showWaitingNotification("알림바에서 질문을 입력하면 현재 화면을 분석해 드려요.")
+              }
+
+              private fun createNotificationChannel() {
+                  val channel = NotificationChannel(
+                      CHANNEL_ID,
+                      "실시간 화면 분석 대기",
+                      NotificationManager.IMPORTANCE_LOW
+                  ).apply {
+                      description = "알림창에서 현재 화면에 대해 바로 질문할 수 있습니다."
+                      setShowBadge(false)
+                  }
+                  notificationManager.createNotificationChannel(channel)
+              }
+
+              fun showWaitingNotification(statusText: String) {
+                  val remoteInput = RemoteInput.Builder(KEY_TEXT_REPLY)
+                      .setLabel("현재 화면에서 궁금한 점을 입력하세요")
+                      .build()
+
+                  val askIntent = Intent(this, NotificationActionReceiver::class.java).apply {
+                      action = ACTION_ASK_QUESTION
+                  }
+                  val askPendingIntent = PendingIntent.getBroadcast(
+                      this,
+                      100,
+                      askIntent,
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                  )
+
+                  val askAction = NotificationCompat.Action.Builder(
+                      android.R.drawable.ic_menu_send,
+                      "질문하기",
+                      askPendingIntent
+                  ).addRemoteInput(remoteInput).build()
+
+                  val hideIntent = Intent(this, NotificationActionReceiver::class.java).apply {
+                      action = ACTION_HIDE_OVERLAY
+                  }
+                  val hidePendingIntent = PendingIntent.getBroadcast(
+                      this,
+                      101,
+                      hideIntent,
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+
+                  val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setSmallIcon(android.R.drawable.ic_menu_search)
+                      .setContentTitle("화면 분석 대기 중")
+                      .setContentText(statusText)
+                      .setOngoing(true)
+                      .setOnlyAlertOnce(true)
+                      .addAction(askAction)
+                      .addAction(android.R.drawable.ic_menu_close_clear_cancel, "글씨 숨기기", hidePendingIntent)
+                      .build()
+
+                  notificationManager.notify(NOTIFICATION_ID, notification)
+              }
+
+              fun handleQuestionFromNotification(question: String) {
+                  showWaitingNotification("분석 요청: $question")
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                      performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+                  }
+
+                  mainHandler.postDelayed({
+                      captureScreenAsJpeg { jpegBytes ->
+                          if (jpegBytes == null) {
+                              showTranslucentOverlay("화면을 캡처할 수 없어요. (보안 앱 화면일 수 있습니다)", 6_000L)
+                              showWaitingNotification("알림바에서 질문을 입력하면 현재 화면을 분석해 드려요.")
+                              return@captureScreenAsJpeg
+                          }
+
+                          showTranslucentOverlay("분석 중... ($question)", autoHideMs = 30_000L)
+
+                          val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                          val apiKey = prefs.getString(KEY_API_KEY, "").orEmpty().trim()
+                          val modelName = prefs.getString(KEY_MODEL_NAME, DEFAULT_MODEL).orEmpty().ifBlank { DEFAULT_MODEL }
+
+                          serviceScope.launch(Dispatchers.IO) {
+                              val answer = GeminiClient.analyzeScreen(apiKey, modelName, jpegBytes, question)
+                              showTranslucentOverlay(answer, autoHideMs = 15_000L)
+                              showWaitingNotification("알림바에서 질문을 입력하면 현재 화면을 분석해 드려요.")
+                          }
+                      }
+                  }, 450L)
+              }
+
+              private fun captureScreenAsJpeg(onResult: (ByteArray?) -> Unit) {
+                  takeScreenshot(
+                      Display.DEFAULT_DISPLAY,
+                      mainExecutor,
+                      object : TakeScreenshotCallback {
+                          override fun onSuccess(result: ScreenshotResult) {
+                              val buffer = result.hardwareBuffer
+                              val softBitmap = try {
+                                  val hw = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
+                                  hw?.copy(Bitmap.Config.ARGB_8888, false)
+                              } catch (_: Exception) {
+                                  null
+                              } finally {
+                                  buffer.close()
+                              }
+
+                              if (softBitmap == null) {
+                                  onResult(null)
+                                  return
+                              }
+
+                              serviceScope.launch(Dispatchers.Default) {
+                                  val bytes = compressBitmapToJpeg(softBitmap)
+                                  softBitmap.recycle()
+                                  mainHandler.post { onResult(bytes) }
+                              }
+                          }
+
+                          override fun onFailure(errorCode: Int) {
+                              onResult(null)
+                          }
+                      }
+                  )
+              }
+
+              private fun compressBitmapToJpeg(source: Bitmap): ByteArray {
+                  val maxSide = 1280
+                  val largest = maxOf(source.width, source.height)
+                  val target = if (largest > maxSide) {
+                      val scale = maxSide.toFloat() / largest
+                      Bitmap.createScaledBitmap(
+                          source,
+                          (source.width * scale).toInt().coerceAtLeast(1),
+                          (source.height * scale).toInt().coerceAtLeast(1),
+                          true
+                      )
+                  } else {
+                      source
+                  }
+
+                  val out = ByteArrayOutputStream()
+                  target.compress(Bitmap.CompressFormat.JPEG, 75, out)
+                  if (target !== source) {
+                      target.recycle()
+                  }
+                  return out.toByteArray()
+              }
+
+              fun showTranslucentOverlay(text: String, autoHideMs: Long = 15_000L) {
+                  mainHandler.post {
+                      mainHandler.removeCallbacks(hideRunnable)
+                      removeOverlayImmediate()
+
+                      val displayWidth = resources.displayMetrics.widthPixels
+                      val bg = GradientDrawable().apply {
+                          setColor(Color.argb(115, 0, 0, 0))
+                          cornerRadius = dp(14).toFloat()
+                      }
+
+                      val tv = TextView(this).apply {
+                          this.text = text
+                          textSize = 15f
+                          setTextColor(Color.argb(230, 255, 255, 255))
+                          setShadowLayer(6f, 0f, 2f, Color.argb(210, 0, 0, 0))
+                          background = bg
+                          setPadding(dp(16), dp(12), dp(16), dp(12))
+                          maxWidth = (displayWidth * 0.85f).toInt()
+                      }
+
+                      val params = WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                          PixelFormat.TRANSLUCENT
+                      ).apply {
+                          gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                          y = dp(72)
+                      }
+
+                      windowManager.addView(tv, params)
+                      overlayView = tv
+
+                      if (autoHideMs > 0L) {
+                          mainHandler.postDelayed(hideRunnable, autoHideMs)
+                      }
+                  }
+              }
+
+              fun hideOverlay() {
+                  mainHandler.post {
+                      mainHandler.removeCallbacks(hideRunnable)
+                      removeOverlayImmediate()
+                  }
+              }
+
+              private fun removeOverlayImmediate() {
+                  overlayView?.let { view ->
+                      if (view.isAttachedToWindow) {
+                          runCatching { windowManager.removeView(view) }
+                      }
+                      overlayView = null
+                  }
+              }
+
+              private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {
+                  hideOverlay()
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  instance = null
+                  removeOverlayImmediate()
+                  notificationManager.cancel(NOTIFICATION_ID)
+                  serviceScope.cancel()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/screenhud/MainActivity.kt
+          package com.example.screenhud
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var statusText: TextView
+              private lateinit var apiKeyInput: EditText
+              private lateinit var modelInput: EditText
+
+              private val notificationPermissionLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+                      updateStatus()
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val prefs = getSharedPreferences(ScreenAnalyzerService.PREFS_NAME, Context.MODE_PRIVATE)
+                  val pad = (20 * resources.displayMetrics.density).toInt()
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad * 2, pad, pad)
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "실시간 화면 분석 HUD (시험판)"
+                      textSize = 20f
+                  }
+
+                  statusText = TextView(this).apply {
+                      textSize = 14f
+                      setPadding(0, pad / 2, 0, pad)
+                  }
+
+                  apiKeyInput = EditText(this).apply {
+                      hint = "Gemini API Key 입력 (Google AI Studio 발급)"
+                      setText(prefs.getString(ScreenAnalyzerService.KEY_API_KEY, ""))
+                  }
+
+                  modelInput = EditText(this).apply {
+                      hint = "모델명 (기본: ${ScreenAnalyzerService.DEFAULT_MODEL})"
+                      setText(
+                          prefs.getString(
+                              ScreenAnalyzerService.KEY_MODEL_NAME,
+                              ScreenAnalyzerService.DEFAULT_MODEL
+                          )
+                      )
+                  }
+
+                  val saveBtn = Button(this).apply {
+                      text = "1. API 키 / 모델 저장"
+                      setOnClickListener {
+                          prefs.edit()
+                              .putString(ScreenAnalyzerService.KEY_API_KEY, apiKeyInput.text.toString().trim())
+                              .putString(
+                                  ScreenAnalyzerService.KEY_MODEL_NAME,
+                                  modelInput.text.toString().trim().ifBlank { ScreenAnalyzerService.DEFAULT_MODEL }
+                              )
+                              .apply()
+                          Toast.makeText(this@MainActivity, "저장 완료!", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+
+                  val notiBtn = Button(this).apply {
+                      text = "2. 알림 권한 허용 (Android 13 이상)"
+                      setOnClickListener {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                              notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                          } else {
+                              Toast.makeText(this@MainActivity, "이미 알림 권한이 허용되어 있어요.", Toast.LENGTH_SHORT).show()
+                          }
+                      }
+                  }
+
+                  val accBtn = Button(this).apply {
+                      text = "3. 접근성 서비스 켜기 (설정으로 이동)"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      }
+                  }
+
+                  val testBtn = Button(this).apply {
+                      text = "4. 반투명 글씨 & 대기 알림 테스트"
+                      setOnClickListener {
+                          val service = ScreenAnalyzerService.instance
+                          if (service == null) {
+                              Toast.makeText(
+                                  this@MainActivity,
+                                  "먼저 3번에서 접근성(설치된 앱 → Screen HUD)을 켜주세요!",
+                                  Toast.LENGTH_LONG
+                              ).show()
+                          } else {
+                              service.showWaitingNotification("알림바에서 질문을 입력하면 현재 화면을 분석해 드려요.")
+                              service.showTranslucentOverlay(
+                                  "테스트 성공! 터치가 뒤 화면으로 그대로 통과됩니다.\n이제 아무 앱이나 열고 알림바에서 질문해 보세요.",
+                                  autoHideMs = 8_000L
+                              )
+                          }
+                      }
+                  }
+
+                  root.addView(title)
+                  root.addView(statusText)
+                  root.addView(apiKeyInput)
+                  root.addView(modelInput)
+                  root.addView(saveBtn)
+                  root.addView(notiBtn)
+                  root.addView(accBtn)
+                  root.addView(testBtn)
+
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  updateStatus()
+              }
+
+              private fun updateStatus() {
+                  val hasNoti = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      ContextCompat.checkSelfPermission(
+                          this,
+                          Manifest.permission.POST_NOTIFICATIONS
+                      ) == PackageManager.PERMISSION_GRANTED
+                  } else {
+                      true
+                  }
+                  val isServiceRunning = ScreenAnalyzerService.instance != null
+
+                  statusText.text = buildString {
+                      appendLine("• 알림 권한: ${if (hasNoti) "허용됨" else "미허용 (2번 클릭)"}")
+                      append("• 접근성 서비스: ${if (isServiceRunning) "실행 중 (상단 알림창 확인)" else "꺼짐 (3번에서 켜기)"}")
+                  }
+              }
+          }
+          EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 34
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScreenHUD-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
